@@ -1,0 +1,32 @@
+# Environment & secrets (jangan commit .env asli, gunakan .env.example)
+.env
+*.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Laravel / PHP
+frontend/laravel/vendor/
+frontend/laravel/node_modules/
+frontend/laravel/storage/framework/cache/*
+!frontend/laravel/storage/framework/cache/.gitkeep
+frontend/laravel/storage/framework/sessions/*
+!frontend/laravel/storage/framework/sessions/.gitkeep
+frontend/laravel/storage/framework/views/*
+!frontend/laravel/storage/framework/views/.gitkeep
+frontend/laravel/storage/logs/*.log
+frontend/laravel/bootstrap/cache/*.php
+frontend/laravel/.env
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,225 @@
+# =====================================================================
+# docker-compose.yml - Orkestrasi Seluruh Layanan Terdistribusi AeroSwap v2
+# UAS Komputasi Paralel dan Terdistribusi (Ganjil 2026/2027)
+#
+# Jalankan seluruh 7 layanan dengan satu perintah:
+#   docker compose up -d --build
+# =====================================================================
+
+services:
+  # -------------------------------------------------------------------
+  # 1. Basis Data Relasional PostgreSQL dengan Named Volume Persisten
+  # -------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: aeroswap-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - aeroswap-net
+
+  # -------------------------------------------------------------------
+  # 2. Redis untuk Cache-Aside, Rate Limiter, dan Session Operator
+  # -------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: aeroswap-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - aeroswap-net
+
+  # -------------------------------------------------------------------
+  # 3. RabbitMQ Broker Pesan beserta Antarmuka Manajemen (port 15672)
+  # -------------------------------------------------------------------
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: aeroswap-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - aeroswap-net
+
+  # -------------------------------------------------------------------
+  # 4. Layanan Backend REST API FastAPI (Uvicorn)
+  # -------------------------------------------------------------------
+  api:
+    build:
+      context: ./backend/api
+      dockerfile: Dockerfile
+    container_name: aeroswap-api
+    restart: unless-stopped
+    command: >
+      sh -c "uvicorn main:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-1}"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-2}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-10}
+      REDIS_URL: redis://redis:6379/0
+      CACHE_ENABLED: ${CACHE_ENABLED:-true}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-60}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      RATE_LIMIT_MAX_REQUESTS: ${RATE_LIMIT_MAX_REQUESTS:-10}
+      RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-10}
+      SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-1800}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/
+      RABBITMQ_QUEUE_NAME: ${RABBITMQ_QUEUE_NAME:-transaksi}
+      RABBITMQ_DLQ_NAME: ${RABBITMQ_DLQ_NAME:-transaksi.dlq}
+      RABBITMQ_MAX_RETRIES: ${RABBITMQ_MAX_RETRIES:-3}
+      AUTO_SEED: ${AUTO_SEED:-true}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-1}
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    networks:
+      - aeroswap-net
+
+  # -------------------------------------------------------------------
+  # 5. Worker Transaksi Asinkron (Konsumen RabbitMQ - Proses Terpisah)
+  # -------------------------------------------------------------------
+  worker:
+    build:
+      context: ./backend/worker
+      dockerfile: Dockerfile
+    container_name: aeroswap-worker
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-2}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-10}
+      REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/
+      RABBITMQ_QUEUE_NAME: ${RABBITMQ_QUEUE_NAME:-transaksi}
+      RABBITMQ_DLQ_NAME: ${RABBITMQ_DLQ_NAME:-transaksi.dlq}
+      WORKER_PREFETCH_COUNT: ${WORKER_PREFETCH_COUNT:-5}
+      WORKER_PROCESS_DELAY: ${WORKER_PROCESS_DELAY:-3}
+      WORKER_MAX_RETRIES: ${WORKER_MAX_RETRIES:-3}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os, time; st = os.stat('/tmp/worker_heartbeat'); exit(0 if time.time() - st.st_mtime < 30 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - aeroswap-net
+
+  # -------------------------------------------------------------------
+  # 6. Frontend Laravel pada PHP-FPM (Terhubung ke API via Jaringan Docker)
+  # -------------------------------------------------------------------
+  frontend-php:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: aeroswap-frontend-php
+    restart: unless-stopped
+    environment:
+      APP_NAME: ${APP_NAME:-AeroSwap Control Hub}
+      APP_ENV: ${APP_ENV:-production}
+      APP_DEBUG: ${APP_DEBUG:-false}
+      APP_KEY: ${APP_KEY}
+      APP_URL: ${APP_URL:-http://localhost:8080}
+      BACKEND_API_URL: ${BACKEND_API_URL:-http://api:8000}
+      SESSION_DRIVER: file
+      CACHE_STORE: file
+      QUEUE_CONNECTION: sync
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit((@fsockopen('127.0.0.1', 9000) || @fsockopen('[::1]', 9000)) ? 0 : 1);"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+    networks:
+      - aeroswap-net
+
+  # -------------------------------------------------------------------
+  # 7. Gerbang Web Nginx (Reverse Proxy ke PHP-FPM)
+  # -------------------------------------------------------------------
+  frontend-nginx:
+    image: nginx:alpine
+    container_name: aeroswap-frontend-nginx
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-8080}:80"
+    volumes:
+      - ./frontend/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./frontend/laravel/public:/var/www/public:ro
+    depends_on:
+      frontend-php:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/nginx-health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    networks:
+      - aeroswap-net
+
+volumes:
+  postgres_data:
+  redis_data:
+  rabbitmq_data:
+
+networks:
+  aeroswap-net:
+    driver: bridge

@@ -1,0 +1,7 @@
+# Dependensi pengujian beban & verifikasi konkurensi pada mesin host
+locust==2.32.5
+httpx==0.28.1
+asyncpg==0.30.0
+aio-pika==9.5.4
+redis==5.2.1
+python-dotenv==1.0.1
